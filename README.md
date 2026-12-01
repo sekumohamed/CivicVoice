@@ -63,7 +63,7 @@ Transcription accuracy may vary depending on the language, accent, recording qua
 - Replace previously uploaded evidence.
 - View saved complaint evidence.
 
-### My Actions â€” Complaint Tracking
+### My Actions - Complaint Tracking
 - View saved complaint records.
 - Edit complaint details.
 - Update complaint status.
@@ -158,31 +158,34 @@ flowchart TD
 ## 5. Project Structure
 
 ```text
+## 5. Project Structure
+
+```text
 CivicVoice/
-â”‚
-â”œâ”€â”€ backend/
-â”‚   â”œâ”€â”€ app/
-â”‚   â”‚   â””â”€â”€ main.py
-â”‚   â”œâ”€â”€ Dockerfile
-â”‚   â””â”€â”€ requirements.txt
-â”‚
-â”œâ”€â”€ frontend/
-â”‚   â”œâ”€â”€ public/
-â”‚   â”œâ”€â”€ src/
-â”‚   â”‚   â”œâ”€â”€ assets/
-â”‚   â”‚   â”œâ”€â”€ App.jsx
-â”‚   â”‚   â”œâ”€â”€ App.css
-â”‚   â”‚   â”œâ”€â”€ index.css
-â”‚   â”‚   â””â”€â”€ main.jsx
-â”‚   â”œâ”€â”€ Dockerfile
-â”‚   â”œâ”€â”€ nginx.conf
-â”‚   â”œâ”€â”€ package.json
-â”‚   â””â”€â”€ vite.config.js
-â”‚
-â”œâ”€â”€ .env.example
-â”œâ”€â”€ .gitignore
-â”œâ”€â”€ docker-compose.yml
-â””â”€â”€ README.md
+|
+|-- backend/
+|   |-- app/
+|   |   `-- main.py
+|   |-- Dockerfile
+|   `-- requirements.txt
+|
+|-- frontend/
+|   |-- public/
+|   |-- src/
+|   |   |-- assets/
+|   |   |-- App.jsx
+|   |   |-- App.css
+|   |   |-- index.css
+|   |   `-- main.jsx
+|   |-- Dockerfile
+|   |-- nginx.conf
+|   |-- package.json
+|   `-- vite.config.js
+|
+|-- .env.example
+|-- .gitignore
+|-- docker-compose.yml
+`-- README.md
 ```
 
 Application data such as the SQLite database and uploaded images is stored separately from the source code.

@@ -1,4 +1,4 @@
-﻿# CivicVoice ðŸ‡®ðŸ‡³
+﻿# CivicVoice
 
 ### A Voice-First Civic Complaint Assistance Platform
 

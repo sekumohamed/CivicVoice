@@ -160,7 +160,6 @@ flowchart TD
 ```text
 ## 5. Project Structure
 
-```text
 CivicVoice/
 |
 |-- backend/

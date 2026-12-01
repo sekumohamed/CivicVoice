@@ -1,0 +1,31 @@
+﻿
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      CIVICVOICE_WHISPER_DEVICE: cpu
+      CIVICVOICE_WHISPER_MODEL: small
+      CIVICVOICE_DB_PATH: /app/app/data/civicvoice.db
+      CIVICVOICE_UPLOAD_DIR: /app/app/uploads
+    volumes:
+      - civicvoice_data:/app/app/data
+      - civicvoice_uploads:/app/app/uploads
+    expose:
+      - "8000"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  civicvoice_data:
+  civicvoice_uploads:

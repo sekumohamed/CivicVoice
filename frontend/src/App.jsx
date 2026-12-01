@@ -21,11 +21,14 @@ import {
   RotateCcw
 } from 'lucide-react'
 
-const API_URL = 'http://localhost:8000/api/actions'
-const TRANSCRIBE_URL = 'http://localhost:8000/api/transcribe'
-const LOCATION_INSIGHTS_URL = 'http://localhost:8000/api/analytics/location-hotspots'
+const API_BASE = (import.meta.env.VITE_API_BASE ?? 'http://localhost:8000').replace(/\/$/, '')
+const API_URL = `${API_BASE}/api/actions`
+const TRANSCRIBE_URL = `${API_BASE}/api/transcribe`
+const UNDERSTAND_URL = `${API_BASE}/api/understand`
+const LOCATION_INSIGHTS_URL = `${API_BASE}/api/analytics/location-hotspots`
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024
+const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
 
 // Whisper language codes are supplied only where the model has a known
 // language token. Other selections use automatic detection instead.
@@ -95,16 +98,16 @@ const categories = [
 function detectCategory(text) {
   const value = text.toLowerCase()
 
-  if (/garbage|trash|rubbish|waste|குப்பை/.test(value))
+  if (/garbage|trash|rubbish|waste|dustbin|litter|dump|kuppai|kuppa|kachra|kachda|kooda|koora|gandagi|குப்பை|कचरा|कूड़ा/.test(value))
     return 'GARBAGE_COLLECTION'
 
-  if (/road|pothole|street damage|சாலை|குழி/.test(value))
+  if (/road|pothole|street damage|sadak|gaddha|gadda|pallam|rasta|raasta|சாலை|குழி|பள்ளம்|सड़क|गड्ढा/.test(value))
     return 'ROAD_DAMAGE'
 
-  if (/water|leakage|water supply|தண்ணீர்/.test(value))
+  if (/water|leakage|water supply|pipe|sewage|paani|pani|tanni|thanni|thanneer|kudineer|தண்ணீர்|குடிநீர்|पानी|नल/.test(value))
     return 'WATER_PROBLEM'
 
-  if (/street ?light|lamp|மின்விளக்கு/.test(value))
+  if (/street ?light|streetlight|lamps?|bulbs?|\blight\b|vilakku|minvilakku|theruvilakku|batti|bijli|மின்விளக்கு|தெருவிளக்கு|बत्ती|लाइट/.test(value))
     return 'STREETLIGHT'
 
   return null
@@ -184,6 +187,11 @@ function App() {
   const [evidenceError, setEvidenceError] = useState('')
   const [evidenceUploading, setEvidenceUploading] = useState(false)
 
+  // SAVED-COMPLAINT PHOTO STATE
+  const [savedEvidenceTargetId, setSavedEvidenceTargetId] = useState(null)
+  const [savedEvidenceUploadingId, setSavedEvidenceUploadingId] = useState(null)
+  const [savedEvidenceErrors, setSavedEvidenceErrors] = useState({})
+
   // MY ACTIONS STATE
   const [actions, setActions] = useState([])
   const [loadingActions, setLoadingActions] = useState(false)
@@ -196,9 +204,12 @@ function App() {
 // REFERENCES
 const chatContainerRef = useRef(null)
 const fileInputRef = useRef(null)
+const savedEvidenceInputRef = useRef(null)
 const mediaRecorderRef = useRef(null)
 const audioStreamRef = useRef(null)
 const audioChunksRef = useRef([])
+const busyRef = useRef(false)
+const actionsRequestRef = useRef(null)
 
   // SCROLL CHAT TO BOTTOM
   useEffect(() => {
@@ -215,6 +226,8 @@ const audioChunksRef = useRef([])
   // LOAD ACTIONS WHEN APP OPENS
   useEffect(() => {
     loadActions()
+    // Runs once on mount; loadActions is a stable function declaration.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // CLEAN UP MICROPHONE RECORDING
@@ -245,6 +258,23 @@ const audioChunksRef = useRef([])
     }
   }, [evidenceFile])
 
+  // CLEAR THE "COPIED" FEEDBACK AFTER A MOMENT
+  useEffect(() => {
+    if (!gccCopiedField) return undefined
+
+    const timer = setTimeout(() => setGccCopiedField(''), 2000)
+    return () => clearTimeout(timer)
+  }, [gccCopiedField])
+
+  // ABORT IN-FLIGHT ACTION REQUESTS ON UNMOUNT
+  useEffect(() => {
+    return () => {
+      const controller = actionsRequestRef.current
+      actionsRequestRef.current = null
+      controller?.abort()
+    }
+  }, [])
+
   // CHAT MESSAGE HELPERS
   const addUserMessage = text => {
     setChatMessages(previous => [
@@ -265,18 +295,46 @@ const audioChunksRef = useRef([])
       await navigator.clipboard.writeText(value || '')
       setGccCopiedField(field)
       setGccCopyError('')
-    } catch (error) {
+    } catch {
       setGccCopyError('Unable to copy. Please select and copy the text manually.')
+    }
+  }
+
+  // LOAD LOCATION INSIGHTS
+  async function loadLocationInsights(signal) {
+    try {
+      const insightsResponse = await fetch(
+        LOCATION_INSIGHTS_URL,
+        signal ? { signal } : undefined
+      )
+
+      if (!insightsResponse.ok) {
+        throw new Error(`Location insights request failed: ${insightsResponse.status}`)
+      }
+
+      const insights = await insightsResponse.json()
+      setLocationInsights(insights)
+      setLocationInsightsError('')
+    } catch (insightsError) {
+      if (insightsError.name === 'AbortError') return
+
+      console.error('Loading location insights failed:', insightsError)
+      setLocationInsightsError('Location insights are temporarily unavailable.')
     }
   }
 
   // LOAD SAVED REQUESTS
   async function loadActions() {
+    actionsRequestRef.current?.abort()
+
+    const controller = new AbortController()
+    actionsRequestRef.current = controller
+
     setLoadingActions(true)
     setActionsError('')
 
     try {
-      const response = await fetch(API_URL)
+      const response = await fetch(API_URL, { signal: controller.signal })
 
       if (!response.ok) {
         throw new Error(`Request failed: ${response.status}`)
@@ -293,21 +351,11 @@ const audioChunksRef = useRef([])
       }
 
       setActions(records)
-
-      try {
-        const insightsResponse = await fetch(LOCATION_INSIGHTS_URL)
-        if (!insightsResponse.ok) {
-          throw new Error(`Location insights request failed: ${insightsResponse.status}`)
-        }
-        const insights = await insightsResponse.json()
-        setLocationInsights(insights)
-        setLocationInsightsError('')
-      } catch (insightsError) {
-        console.error('Loading location insights failed:', insightsError)
-        setLocationInsightsError('Location insights are temporarily unavailable.')
-      }
+      await loadLocationInsights(controller.signal)
 
     } catch (error) {
+      if (error.name === 'AbortError') return
+
       console.error('Loading actions failed:', error)
 
       setActionsError(
@@ -315,7 +363,10 @@ const audioChunksRef = useRef([])
       )
 
     } finally {
-      setLoadingActions(false)
+      if (actionsRequestRef.current === controller) {
+        actionsRequestRef.current = null
+        setLoadingActions(false)
+      }
     }
   }
 
@@ -380,8 +431,8 @@ const audioChunksRef = useRef([])
 
     if (!file) return
 
-    if (!file.type.startsWith('image/')) {
-      setEvidenceError('Please select a valid image file.')
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+      setEvidenceError('Please select a JPG, PNG or WebP image.')
       event.target.value = ''
       return
     }
@@ -395,48 +446,50 @@ const audioChunksRef = useRef([])
     setEvidenceFile(file)
   }
 
-  // MAIN CHAT FLOW
-  const sendMessage = () => {
-    const text = message.trim()
-
-    if (!text || isSending || isEditing) return
-
-    addUserMessage(text)
-    setMessage('')
-    setStatus('')
-
-    const currentStep = conversationStep
-
-    // STEP 1: IDENTIFY ISSUE
-    if (
-      currentStep === 'start' ||
-      currentStep === 'completed'
-    ) {
-      if (currentStep === 'completed') {
-        setComplaintDraft(null)
-        setTaskResult(null)
-        clearEvidence()
-      }
-
-      const category = detectCategory(text)
-
-      if (!category) {
-        setConversationStep('category')
-
-        addAssistantMessage(
-          'I can help you report a civic issue. Is it about garbage collection, road damage, water problems or streetlights?'
-        )
-
-        return
-      }
-
-      setComplaintDraft({
-        category,
-        description: text,
-        location: '',
-        duration: ''
+  // UNDERSTAND A MESSAGE WITH THE BACKEND
+  const understandMessage = async (text, expect = null) => {
+    const response = await fetch(UNDERSTAND_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        language,
+        expect
       })
+    })
 
+    const data = await response.json().catch(() => ({}))
+
+    if (!response.ok) {
+      throw new Error(data.detail || `Understanding failed: ${response.status}`)
+    }
+
+    return data
+  }
+
+  // APPLY UNDERSTOOD FIELDS AND ASK ONLY FOR WHAT IS STILL MISSING
+  const applyUnderstanding = (result, fallbackText) => {
+    const draft = {
+      category: result.category || detectCategory(fallbackText),
+      description: result.description || fallbackText,
+      location: result.location || '',
+      duration: result.duration || '',
+      severity: result.severity || 'NORMAL'
+    }
+
+    setComplaintDraft(draft)
+
+    if (!draft.category) {
+      setConversationStep('category')
+
+      addAssistantMessage(
+        'I can help you report a civic issue. Is it about garbage collection, road damage, water problems or streetlights?'
+      )
+
+      return
+    }
+
+    if (!draft.location) {
       setConversationStep('location')
 
       addAssistantMessage(
@@ -446,80 +499,175 @@ const audioChunksRef = useRef([])
       return
     }
 
-    // STEP 2: IDENTIFY CATEGORY
-    if (currentStep === 'category') {
-      const category = detectCategory(text)
+    if (!draft.duration) {
+      setConversationStep('duration')
 
-      if (!category) {
+      addAssistantMessage(
+        `I understand the problem in ${draft.location}. How long have you been facing it?`
+      )
+
+      return
+    }
+
+    setConversationStep('preview')
+
+    addAssistantMessage(
+      'I have collected your complaint details. Please review the preview below. Your complaint will only be saved after your approval.'
+    )
+  }
+
+  // MAIN CHAT FLOW
+  const sendMessage = async () => {
+    const text = message.trim()
+
+    if (!text || busyRef.current || isEditing) return
+
+    busyRef.current = true
+    setIsSending(true)
+
+    addUserMessage(text)
+    setMessage('')
+    setStatus('')
+
+    const currentStep = conversationStep
+
+    try {
+      // STEP 1: IDENTIFY ISSUE
+      if (
+        currentStep === 'start' ||
+        currentStep === 'completed'
+      ) {
+        if (currentStep === 'completed') {
+          setComplaintDraft(null)
+          setTaskResult(null)
+          clearEvidence()
+        }
+
+        try {
+          const result = await understandMessage(text)
+          applyUnderstanding(result, text)
+        } catch (error) {
+          console.error('Understanding failed, using local fallback:', error)
+
+          setStatus(
+            'The understanding service is unavailable, so I used a simpler check.'
+          )
+
+          applyUnderstanding({
+            category: detectCategory(text),
+            description: text,
+            location: '',
+            duration: '',
+            severity: 'NORMAL'
+          }, text)
+        }
+
+        return
+      }
+
+      // STEP 2: IDENTIFY CATEGORY
+      if (currentStep === 'category') {
+        try {
+          const result = await understandMessage(text)
+          applyUnderstanding(result, text)
+        } catch (error) {
+          console.error('Understanding failed, using local fallback:', error)
+
+          const category = detectCategory(text)
+
+          if (!category) {
+            addAssistantMessage(
+              'I could not identify the issue. Please mention garbage, road damage, water problems or streetlights.'
+            )
+
+            return
+          }
+
+          applyUnderstanding({
+            category,
+            description: text,
+            location: '',
+            duration: '',
+            severity: 'NORMAL'
+          }, text)
+        }
+
+        return
+      }
+
+      // STEP 3: COLLECT LOCATION
+      if (currentStep === 'location') {
+        let location = text
+
+        try {
+          const result = await understandMessage(text, 'location')
+          location = result.location || text
+        } catch (error) {
+          console.error('Location understanding failed, using typed text:', error)
+        }
+
+        const nextDraft = { ...(complaintDraft || {}), location }
+        setComplaintDraft(nextDraft)
+
+        if (!nextDraft.duration) {
+          setConversationStep('duration')
+
+          addAssistantMessage(
+            'Thank you! How long have you been facing this problem?'
+          )
+        } else {
+          setConversationStep('preview')
+
+          addAssistantMessage(
+            'I have collected your complaint details. Please review the preview below.'
+          )
+        }
+
+        return
+      }
+
+      // STEP 4: COLLECT DURATION
+      if (currentStep === 'duration') {
+        let duration = text
+
+        try {
+          const result = await understandMessage(text, 'duration')
+          duration = result.duration || text
+        } catch (error) {
+          console.error('Duration understanding failed, using typed text:', error)
+        }
+
+        setComplaintDraft(previous => ({
+          ...previous,
+          duration
+        }))
+
+        setConversationStep('preview')
+
         addAssistantMessage(
-          'I could not identify the issue. Please mention garbage, road damage, water problems or streetlights.'
+          'I have collected your complaint details. Please review the preview below. Your complaint will only be saved after your approval.'
         )
 
         return
       }
 
-      setComplaintDraft({
-        category,
-        description: text,
-        location: '',
-        duration: ''
-      })
-
-      setConversationStep('location')
-
-      addAssistantMessage(
-        'Understood. Which area or street is affected?'
-      )
-
-      return
-    }
-
-    // STEP 3: COLLECT LOCATION
-    if (currentStep === 'location') {
-      setComplaintDraft(previous => ({
-        ...previous,
-        location: text
-      }))
-
-      setConversationStep('duration')
-
-      addAssistantMessage(
-        'Thank you! How long have you been facing this problem?'
-      )
-
-      return
-    }
-
-    // STEP 4: COLLECT DURATION
-    if (currentStep === 'duration') {
-      setComplaintDraft(previous => ({
-        ...previous,
-        duration: text
-      }))
-
-      setConversationStep('preview')
-
-      addAssistantMessage(
-        'I have collected your complaint details. Please review the preview below. Your complaint will only be saved after your approval.'
-      )
-
-      return
-    }
-
-    // STEP 5: HANDLE MESSAGES AFTER PREVIEW
-    if (currentStep === 'preview') {
-      addAssistantMessage(
-        'Your complaint preview is ready. Use Edit Details to make changes or Confirm & Save when everything is correct.'
-      )
-
-      return
+      // STEP 5: HANDLE MESSAGES AFTER PREVIEW
+      if (currentStep === 'preview') {
+        addAssistantMessage(
+          'Your complaint preview is ready. Use Edit Details to make changes or Confirm & Save when everything is correct.'
+        )
+      }
+    } finally {
+      busyRef.current = false
+      setIsSending(false)
     }
   }
 
   // CONFIRM AND SAVE COMPLAINT
   const confirmComplaint = async () => {
-    if (!complaintDraft || isSending) return
+    if (!complaintDraft || busyRef.current) return
 
+    busyRef.current = true
     setIsSending(true)
     setStatus('Saving your approved complaint...')
 
@@ -531,8 +679,9 @@ const audioChunksRef = useRef([])
         },
         body: JSON.stringify({
           category: complaintDraft.category,
-          description: `${complaintDraft.description} Duration: ${complaintDraft.duration}`,
-          location: complaintDraft.location
+          description: complaintDraft.description,
+          location: complaintDraft.location,
+          duration: complaintDraft.duration
         })
       })
 
@@ -609,6 +758,7 @@ const audioChunksRef = useRef([])
       )
 
     } finally {
+      busyRef.current = false
       setIsSending(false)
     }
   }
@@ -631,9 +781,9 @@ const audioChunksRef = useRef([])
 
   const saveEditedDetails = () => {
     if (
-      !editDraft?.description.trim() ||
-      !editDraft?.location.trim() ||
-      !editDraft?.duration.trim()
+      !editDraft?.description?.trim() ||
+      !editDraft?.location?.trim() ||
+      !editDraft?.duration?.trim()
     ) {
       setStatus(
         'Please complete the description, location and duration before saving your edits.'
@@ -675,7 +825,8 @@ const audioChunksRef = useRef([])
     setSavedEditDraft({
       category: action.category || 'GARBAGE_COLLECTION',
       description: action.description || '',
-      location: action.location || ''
+      location: action.location || '',
+      duration: action.duration || ''
     })
 
     setSavedEditError('')
@@ -727,7 +878,8 @@ const audioChunksRef = useRef([])
           body: JSON.stringify({
             category: savedEditDraft.category,
             description: savedEditDraft.description.trim(),
-            location: savedEditDraft.location.trim()
+            location: savedEditDraft.location.trim(),
+            duration: (savedEditDraft.duration || '').trim()
           })
         }
       )
@@ -825,6 +977,72 @@ const saveGovernmentReference = async action => {
   }
 }
 
+  // ADD OR REPLACE PHOTO EVIDENCE FOR A SAVED COMPLAINT
+  const chooseSavedEvidence = actionId => {
+    setSavedEvidenceTargetId(actionId)
+    setSavedEvidenceErrors(previous => ({ ...previous, [actionId]: '' }))
+
+    if (savedEvidenceInputRef.current) {
+      savedEvidenceInputRef.current.value = ''
+      savedEvidenceInputRef.current.click()
+    }
+  }
+
+  const handleSavedEvidenceChange = async event => {
+    const file = event.target.files?.[0]
+    const actionId = savedEvidenceTargetId
+
+    event.target.value = ''
+
+    if (!file || !actionId) return
+
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+      setSavedEvidenceErrors(previous => ({
+        ...previous,
+        [actionId]: 'Please select a JPG, PNG or WebP image.'
+      }))
+      return
+    }
+
+    if (file.size > MAX_FILE_SIZE) {
+      setSavedEvidenceErrors(previous => ({
+        ...previous,
+        [actionId]: 'Image size must be less than 5 MB.'
+      }))
+      return
+    }
+
+    setSavedEvidenceUploadingId(actionId)
+    setSavedEvidenceErrors(previous => ({ ...previous, [actionId]: '' }))
+
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+
+      const response = await fetch(
+        `${API_URL}/${encodeURIComponent(actionId)}/evidence`,
+        { method: 'POST', body: formData }
+      )
+
+      const data = await response.json().catch(() => ({}))
+
+      if (!response.ok) {
+        throw new Error(data.detail || 'Photo upload failed.')
+      }
+
+      await loadActions()
+      setStatus('Photo evidence uploaded successfully.')
+    } catch (error) {
+      setSavedEvidenceErrors(previous => ({
+        ...previous,
+        [actionId]: error.message || 'Photo upload failed.'
+      }))
+    } finally {
+      setSavedEvidenceUploadingId(null)
+      setSavedEvidenceTargetId(null)
+    }
+  }
+
   const updateFollowUpField = (actionId, field, value) => {
     setFollowUpForms(previous => ({
       ...previous,
@@ -883,6 +1101,7 @@ const saveGovernmentReference = async action => {
           citizen_status: data.action.citizen_status || 'NOT_UPDATED'
         }
       }))
+      await loadLocationInsights()
       setStatus('Your follow-up update has been saved.')
     } catch (error) {
       setFollowUpErrors(previous => ({
@@ -940,6 +1159,7 @@ const saveGovernmentReference = async action => {
         cancelSavedActionEdit()
       }
 
+      await loadLocationInsights()
       window.alert(`Complaint ${actionId} has been withdrawn successfully.`)
 
     } catch (error) {
@@ -990,6 +1210,7 @@ const saveGovernmentReference = async action => {
       setActions(previous => previous.map(item =>
         (item.id || item.task_id) === actionId ? data.action : item
       ))
+      await loadLocationInsights()
     } catch (error) {
       console.error('Department status update failed:', error)
       setStatusUpdateError(error.message || 'Unable to update complaint status.')
@@ -1430,7 +1651,7 @@ const saveGovernmentReference = async action => {
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept="image/*"
+                      accept="image/jpeg,image/png,image/webp"
                       onChange={handleEvidenceChange}
                       className="hidden"
                     />
@@ -1485,7 +1706,7 @@ const saveGovernmentReference = async action => {
                     )}
 
                     <p className="mt-2 text-xs text-slate-500">
-                      Image files only. Maximum size: 5 MB.
+                      JPG, PNG or WebP only. Maximum size: 5 MB.
                     </p>
                   </div>
 
@@ -1946,6 +2167,15 @@ const saveGovernmentReference = async action => {
             )}
           </div>
 
+          {/* SHARED INPUT FOR ADDING EVIDENCE TO A SAVED COMPLAINT */}
+          <input
+            ref={savedEvidenceInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            onChange={handleSavedEvidenceChange}
+            className="hidden"
+          />
+
           {/* SEARCH AND FILTER */}
           <div className="mb-5 grid gap-3 sm:grid-cols-[1fr_220px]">
             <input
@@ -2052,7 +2282,7 @@ const saveGovernmentReference = async action => {
                 const evidenceUrl = action.evidence_url
                   ? action.evidence_url.startsWith('http')
                     ? action.evidence_url
-                    : `http://localhost:8000${action.evidence_url}`
+                    : `${API_BASE}${action.evidence_url}`
                   : null
 
                 return (
@@ -2127,6 +2357,19 @@ const saveGovernmentReference = async action => {
                           />
                         </label>
 
+                        <label className="block text-xs text-slate-400">
+                          DURATION
+
+                          <input
+                            value={savedEditDraft.duration}
+                            onChange={event =>
+                              updateSavedEditField('duration', event.target.value)
+                            }
+                            className="mt-2 w-full rounded-xl border border-white/10 bg-[#0D1020] p-3 text-sm text-white outline-none focus:border-violet-400/50"
+                            placeholder="How long has this issue existed?"
+                          />
+                        </label>
+
                         {savedEditError && (
                           <div className="rounded-xl border border-red-400/20 bg-red-400/10 p-3 text-sm text-red-300">
                             {savedEditError}
@@ -2170,6 +2413,13 @@ const saveGovernmentReference = async action => {
                             <MapPin size={13} />
                             {action.location || 'Location not specified'}
                           </p>
+
+                          {action.duration && (
+                            <p className="mt-2 flex items-center gap-2 text-xs text-slate-500">
+                              <Clock size={13} />
+                              {action.duration}
+                            </p>
+                          )}
 
                           <p className="mt-2 flex items-center gap-2 text-xs text-violet-300">
                             <ShieldCheck size={13} />
@@ -2285,6 +2535,30 @@ const saveGovernmentReference = async action => {
                               <p className="mt-1 text-xs text-slate-500">
                                 Select the photo to open it in a new tab.
                               </p>
+                            </div>
+                          )}
+
+                          {action.status !== 'WITHDRAWN' && action.status !== 'RESOLVED' && (
+                            <div className="mt-3">
+                              <button
+                                type="button"
+                                onClick={() => chooseSavedEvidence(actionId)}
+                                disabled={savedEvidenceUploadingId === actionId}
+                                className="flex items-center gap-2 rounded-lg border border-violet-400/30 px-3 py-2 text-xs font-medium text-violet-300 transition hover:bg-violet-400/10 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <ImagePlus size={14} />
+                                {savedEvidenceUploadingId === actionId
+                                  ? 'Uploading...'
+                                  : evidenceUrl
+                                    ? 'Replace photo'
+                                    : 'Add photo'}
+                              </button>
+
+                              {savedEvidenceErrors[actionId] && (
+                                <p className="mt-2 text-xs text-red-400">
+                                  {savedEvidenceErrors[actionId]}
+                                </p>
+                              )}
                             </div>
                           )}
                         </div>
@@ -2432,6 +2706,19 @@ const saveGovernmentReference = async action => {
                               >
                                 <Pencil size={14} />
                                 Edit
+                              </button>
+                            )}
+
+                            {getNextDepartmentStatus(action.status) && (
+                              <button
+                                type="button"
+                                onClick={() => updateDepartmentStatus(action, getNextDepartmentStatus(action.status))}
+                                disabled={savingSavedAction || editingActionId !== null || withdrawingActionId !== null || updatingStatusId !== null}
+                                className="flex items-center gap-2 rounded-lg border border-sky-400/30 px-4 py-2 text-xs font-medium text-sky-300 transition hover:bg-sky-400/10 disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                {updatingStatusId === actionId
+                                  ? 'Updating...'
+                                  : `Advance to ${getNextDepartmentStatus(action.status).replace('_', ' ')}`}
                               </button>
                             )}
 

@@ -29,3 +29,6 @@ backend/uploads/*
 .vscode/
 .idea/
 .DS_Store
+# Docker local overrides
+docker-compose.override.yml
+docker-compose.*.override.yml

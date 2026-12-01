@@ -12,12 +12,23 @@ import tempfile
 import re
 from difflib import SequenceMatcher
 from typing import Optional
+from contextlib import contextmanager
+import threading
+from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="CivicVoice API", version="1.2.0")
 
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get(
+        "CIVICVOICE_ALLOWED_ORIGINS", "http://localhost:5173"
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -25,9 +36,8 @@ app.add_middleware(
 
 # PATHS
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "civicvoice.db"
-UPLOAD_DIR = BASE_DIR / "uploads"
-
+DB_PATH = Path(os.environ.get("CIVICVOICE_DB_PATH", str(BASE_DIR / "civicvoice.db")))
+UPLOAD_DIR = Path(os.environ.get("CIVICVOICE_UPLOAD_DIR", str(BASE_DIR / "uploads")))
 
 
 # WHISPER GPU CONFIGURATION
@@ -68,26 +78,73 @@ def register_cuda_dlls():
 
 register_cuda_dlls()
 
-from faster_whisper import WhisperModel
+try:
+    from faster_whisper import WhisperModel
+except Exception as import_error:
+    WhisperModel = None
+    print(
+        "Whisper is unavailable; voice transcription is disabled: "
+        f"{import_error}"
+    )
 
 whisper_model = None
+whisper_load_lock = threading.Lock()
+whisper_transcribe_lock = threading.Lock()
+
+WHISPER_DEVICE = os.environ.get(
+    "CIVICVOICE_WHISPER_DEVICE", ""
+).strip().lower()
+WHISPER_MODEL_NAME = os.environ.get(
+    "CIVICVOICE_WHISPER_MODEL", "small"
+).strip() or "small"
 
 
 def get_whisper_model():
     global whisper_model
 
-    if whisper_model is None:
-        print("Loading Whisper small model on NVIDIA GPU...")
-
-        whisper_model = WhisperModel(
-            "small",
-            device="cuda",
-            compute_type="float16"
+    if WhisperModel is None:
+        raise RuntimeError(
+            "Speech transcription is not available because faster-whisper "
+            "is not installed."
         )
 
-        print("Whisper model loaded successfully!")
+    if whisper_model is not None:
+        return whisper_model
 
-    return whisper_model
+    with whisper_load_lock:
+        if whisper_model is not None:
+            return whisper_model
+
+        if WHISPER_DEVICE in {"cpu", "cuda"}:
+            candidates = [
+                (
+                    WHISPER_DEVICE,
+                    "int8" if WHISPER_DEVICE == "cpu" else "float16",
+                )
+            ]
+        else:
+            # Prefer the GPU, but keep the app usable on CPU-only machines.
+            candidates = [("cuda", "float16"), ("cpu", "int8")]
+
+        last_error = None
+        for device, compute_type in candidates:
+            try:
+                print(
+                    f"Loading Whisper {WHISPER_MODEL_NAME} model on "
+                    f"{device} ({compute_type})..."
+                )
+                whisper_model = WhisperModel(
+                    WHISPER_MODEL_NAME,
+                    device=device,
+                    compute_type=compute_type,
+                )
+                print("Whisper model loaded successfully!")
+                return whisper_model
+            except Exception as error:
+                last_error = error
+                print(f"Whisper {device} load failed: {error}")
+
+        raise RuntimeError(f"Unable to load Whisper model: {last_error}")
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -217,7 +274,7 @@ def find_possible_duplicate(category, description, location, exclude_id=None):
         candidates = connection.execute(
             """SELECT id, category, description, location, status
                FROM actions
-               WHERE status != 'WITHDRAWN'
+               WHERE status NOT IN ('WITHDRAWN', 'RESOLVED')
                ORDER BY created_at DESC
                LIMIT 500"""
         ).fetchall()
@@ -259,10 +316,18 @@ def find_possible_duplicate(category, description, location, exclude_id=None):
     return best_match
 
 # DATABASE CONNECTION
+@contextmanager
 def get_db():
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
-    return connection
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 # INITIALIZE DATABASE
@@ -275,6 +340,7 @@ def initialize_database():
                 category TEXT NOT NULL,
                 description TEXT NOT NULL,
                 location TEXT,
+                duration TEXT,
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 evidence_filename TEXT,
@@ -301,6 +367,12 @@ def initialize_database():
             connection.execute("""
                 ALTER TABLE actions
                 ADD COLUMN assigned_department TEXT
+            """)
+
+        if "duration" not in columns:
+            connection.execute("""
+                ALTER TABLE actions
+                ADD COLUMN duration TEXT
             """)
 
         # Migrate priority-analysis fields independently for existing databases.
@@ -342,15 +414,44 @@ def initialize_database():
             )
         """)
 
+        # One-time cleanup for complaints saved before duration was its own column.
+        legacy_rows = connection.execute(
+            """SELECT id, description FROM actions
+               WHERE duration IS NULL
+                 AND description LIKE '%Duration:%'"""
+        ).fetchall()
+
+        for legacy in legacy_rows:
+            match = re.search(
+                r"\s*Duration:\s*(.+)$",
+                legacy["description"] or "",
+                re.IGNORECASE,
+            )
+            if not match:
+                continue
+
+            legacy_duration = match.group(1).strip()
+            legacy_description = (
+                legacy["description"] or ""
+            )[:match.start()].rstrip()
+
+            connection.execute(
+                "UPDATE actions SET description = ?, duration = ? WHERE id = ?",
+                (legacy_description, legacy_duration, legacy["id"]),
+            )
+
+        # One-time backfill only: do not overwrite priorities that already exist.
         existing_actions = connection.execute(
-            "SELECT id, category, description FROM actions"
+            """SELECT id, category, description, duration
+               FROM actions
+               WHERE priority IS NULL OR assigned_department IS NULL"""
         ).fetchall()
 
         for existing in existing_actions:
             department = get_assigned_department(existing["category"])
             analysis = analyze_complaint(
                 existing["category"],
-                existing["description"]
+                f"{existing['description'] or ''} {existing['duration'] or ''}".strip()
             )
 
             connection.execute(
@@ -413,21 +514,31 @@ initialize_database()
 
 
 # REQUEST MODELS
+MAX_DESCRIPTION_LENGTH = 5000
+MAX_LOCATION_LENGTH = 300
+MAX_DURATION_LENGTH = 200
+MAX_REFERENCE_LENGTH = 100
+
+
 class ActionCreate(BaseModel):
     category: str
     description: str
     location: str = ""
+    duration: str = ""
 
 
 class ActionUpdate(BaseModel):
     category: str
     description: str
     location: str = ""
+    duration: str = ""
 
 
 class ActionStatusUpdate(BaseModel):
     status: str
     note: str = ""
+
+
 class GovernmentReferenceUpdate(BaseModel):
     government_reference_id: str
 
@@ -437,8 +548,39 @@ class FollowUpCreate(BaseModel):
     follow_up_date: Optional[str] = None
     citizen_status: str
 
+
+def _get_status_history(action_id):
+    with get_db() as connection:
+        rows = connection.execute(
+            """
+            SELECT status, note, changed_at
+            FROM action_status_history
+            WHERE action_id = ?
+            ORDER BY changed_at ASC, id ASC
+            """,
+            (action_id,),
+        ).fetchall()
+
+    return [dict(item) for item in rows]
+
+
+def _get_follow_up_history(action_id):
+    with get_db() as connection:
+        rows = connection.execute(
+            """
+            SELECT note, follow_up_date, citizen_status, created_at
+            FROM action_followup_history
+            WHERE action_id = ?
+            ORDER BY created_at ASC, id ASC
+            """,
+            (action_id,),
+        ).fetchall()
+
+    return [dict(item) for item in rows]
+
+
 # FORMAT ACTION RESPONSE
-def format_action(row):
+def format_action(row, status_history=None, follow_up_history=None):
     action = dict(row)
 
     filename = action.pop("evidence_filename", None)
@@ -449,31 +591,19 @@ def format_action(row):
         else None
     )
 
-    with get_db() as connection:
-        history = connection.execute(
-            """
-            SELECT status, note, changed_at
-            FROM action_status_history
-            WHERE action_id = ?
-            ORDER BY changed_at ASC, id ASC
-            """,
-            (action["id"],),
-        ).fetchall()
+    action["status_history"] = (
+        status_history
+        if status_history is not None
+        else _get_status_history(action["id"])
+    )
 
-    action["status_history"] = [dict(item) for item in history]
+    action["follow_up_history"] = (
+        follow_up_history
+        if follow_up_history is not None
+        else _get_follow_up_history(action["id"])
+    )
 
-    with get_db() as connection:
-        followups = connection.execute(
-            """
-            SELECT note, follow_up_date, citizen_status, created_at
-            FROM action_followup_history
-            WHERE action_id = ?
-            ORDER BY created_at ASC, id ASC
-            """,
-            (action["id"],),
-        ).fetchall()
-
-    action["follow_up_history"] = [dict(item) for item in followups]
+    action["duration"] = action.get("duration") or ""
     action["citizen_status"] = action.get("citizen_status") or "NOT_UPDATED"
     action["next_follow_up_date"] = action.get("next_follow_up_date")
     return action
@@ -498,39 +628,70 @@ def health():
 @app.post("/api/actions")
 def create_action(action: ActionCreate):
 
-    if not action.category.strip():
+    category = action.category.strip().upper()
+    description = action.description.strip()
+    location = action.location.strip()
+    duration = action.duration.strip()
+
+    if not category:
         raise HTTPException(400, "Category is required")
 
-    if not action.description.strip():
+    if category not in VALID_CATEGORIES:
+        raise HTTPException(
+            400,
+            "Category must be one of: " + ", ".join(sorted(VALID_CATEGORIES)),
+        )
+
+    if not description:
         raise HTTPException(400, "Description is required")
+
+    if len(description) > MAX_DESCRIPTION_LENGTH:
+        raise HTTPException(
+            413,
+            f"Description must be {MAX_DESCRIPTION_LENGTH} characters or fewer",
+        )
+
+    if len(location) > MAX_LOCATION_LENGTH:
+        raise HTTPException(
+            413,
+            f"Location must be {MAX_LOCATION_LENGTH} characters or fewer",
+        )
+
+    if len(duration) > MAX_DURATION_LENGTH:
+        raise HTTPException(
+            413,
+            f"Duration must be {MAX_DURATION_LENGTH} characters or fewer",
+        )
 
     task_id = "CV-" + str(uuid.uuid4())[:8].upper()
     created_at = datetime.now(timezone.utc).isoformat()
-    analysis = analyze_complaint(action.category, action.description)
-    duplicate = find_possible_duplicate(
-        action.category, action.description, action.location
+    analysis = analyze_complaint(
+        category,
+        f"{description} {duration}".strip(),
     )
+    duplicate = find_possible_duplicate(category, description, location)
 
     with get_db() as connection:
         connection.execute(
             """
             INSERT INTO actions
             (
-                id, category, description, location,
+                id, category, description, location, duration,
                 status, created_at, assigned_department,
                 priority, priority_score, priority_reason,
                 duplicate_of, duplicate_score, duplicate_reason
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 task_id,
-                action.category,
-                action.description,
-                action.location,
+                category,
+                description,
+                location,
+                duration,
                 "DRAFT",
                 created_at,
-                get_assigned_department(action.category),
+                get_assigned_department(category),
                 analysis["priority"],
                 analysis["priority_score"],
                 analysis["priority_reason"],
@@ -554,7 +715,8 @@ def create_action(action: ActionCreate):
         "task_id": task_id,
         "status": "DRAFT",
         "created_at": created_at,
-        "assigned_department": get_assigned_department(action.category),
+        "duration": duration,
+        "assigned_department": get_assigned_department(category),
         **analysis,
         **(duplicate or {
             "duplicate_of": None,
@@ -570,16 +732,39 @@ def create_action(action: ActionCreate):
 @app.put("/api/actions/{task_id}")
 def update_action(task_id: str, action: ActionUpdate):
 
-    if not action.category.strip():
+    category = action.category.strip().upper()
+    description = action.description.strip()
+    location = action.location.strip()
+    duration = action.duration.strip()
+
+    if not category:
+        raise HTTPException(status_code=400, detail="Category is required")
+
+    if category not in VALID_CATEGORIES:
         raise HTTPException(
             status_code=400,
-            detail="Category is required"
+            detail="Category must be one of: " + ", ".join(sorted(VALID_CATEGORIES)),
         )
 
-    if not action.description.strip():
+    if not description:
+        raise HTTPException(status_code=400, detail="Description is required")
+
+    if len(description) > MAX_DESCRIPTION_LENGTH:
         raise HTTPException(
-            status_code=400,
-            detail="Description is required"
+            status_code=413,
+            detail=f"Description must be {MAX_DESCRIPTION_LENGTH} characters or fewer",
+        )
+
+    if len(location) > MAX_LOCATION_LENGTH:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Location must be {MAX_LOCATION_LENGTH} characters or fewer",
+        )
+
+    if len(duration) > MAX_DURATION_LENGTH:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Duration must be {MAX_DURATION_LENGTH} characters or fewer",
         )
 
     with get_db() as connection:
@@ -602,11 +787,11 @@ def update_action(task_id: str, action: ActionUpdate):
             )
 
         analysis = analyze_complaint(
-            action.category,
-            action.description
+            category,
+            f"{description} {duration}".strip(),
         )
         duplicate = find_possible_duplicate(
-            action.category, action.description, action.location,
+            category, description, location,
             exclude_id=task_id
         )
 
@@ -616,6 +801,7 @@ def update_action(task_id: str, action: ActionUpdate):
             SET category = ?,
                 description = ?,
                 location = ?,
+                duration = ?,
                 assigned_department = ?,
                 priority = ?,
                 priority_score = ?,
@@ -626,10 +812,11 @@ def update_action(task_id: str, action: ActionUpdate):
             WHERE id = ?
             """,
             (
-                action.category.strip(),
-                action.description.strip(),
-                action.location.strip(),
-                get_assigned_department(action.category),
+                category,
+                description,
+                location,
+                duration,
+                get_assigned_department(category),
                 analysis["priority"],
                 analysis["priority_score"],
                 analysis["priority_reason"],
@@ -792,10 +979,10 @@ async def upload_evidence(
             detail="Complaint not found"
         )
 
-    if action["status"] == "WITHDRAWN":
+    if action["status"] in {"WITHDRAWN", "RESOLVED"}:
         raise HTTPException(
             status_code=409,
-            detail="Evidence cannot be added to a withdrawn complaint"
+            detail="Evidence cannot be added to a withdrawn or resolved complaint"
         )
 
     if file.content_type not in ALLOWED_IMAGES:
@@ -835,6 +1022,7 @@ async def upload_evidence(
     extension = ALLOWED_IMAGES[file.content_type]
     filename = f"{uuid.uuid4().hex}{extension}"
     file_path = UPLOAD_DIR / filename
+    previous_filename = action["evidence_filename"]
 
     try:
         file_path.write_bytes(contents)
@@ -848,6 +1036,12 @@ async def upload_evidence(
                 """,
                 (filename, task_id),
             )
+
+        if previous_filename and previous_filename != filename:
+            try:
+                (UPLOAD_DIR / previous_filename).unlink(missing_ok=True)
+            except OSError as error:
+                print(f"Unable to remove old evidence file: {error}")
 
     except Exception:
         if file_path.exists():
@@ -929,6 +1123,12 @@ def save_government_reference(
             detail="Government reference number is required"
         )
 
+    if len(reference_id) > MAX_REFERENCE_LENGTH:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Reference number must be {MAX_REFERENCE_LENGTH} characters or fewer"
+        )
+
     with get_db() as connection:
         existing = connection.execute(
             "SELECT id FROM actions WHERE id = ?",
@@ -994,12 +1194,18 @@ def create_follow_up(task_id: str, update: FollowUpCreate):
 
     with get_db() as connection:
         existing = connection.execute(
-            "SELECT id FROM actions WHERE id = ?",
+            "SELECT id, next_follow_up_date FROM actions WHERE id = ?",
             (task_id,),
         ).fetchone()
 
         if existing is None:
             raise HTTPException(status_code=404, detail="Complaint not found")
+
+        # Omitted date keeps the existing schedule; an explicit empty value clears it.
+        if follow_up_date is None:
+            scheduled_date = existing["next_follow_up_date"]
+        else:
+            scheduled_date = follow_up_date or None
 
         connection.execute(
             """
@@ -1007,7 +1213,7 @@ def create_follow_up(task_id: str, update: FollowUpCreate):
             SET citizen_status = ?, next_follow_up_date = ?
             WHERE id = ?
             """,
-            (requested_status, follow_up_date or None, task_id),
+            (requested_status, scheduled_date, task_id),
         )
 
         connection.execute(
@@ -1016,7 +1222,7 @@ def create_follow_up(task_id: str, update: FollowUpCreate):
             (action_id, note, follow_up_date, citizen_status, created_at)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (task_id, note, follow_up_date or None, requested_status, created_at),
+            (task_id, note, scheduled_date, requested_status, created_at),
         )
 
         updated = connection.execute(
@@ -1041,7 +1247,51 @@ def get_actions():
             "SELECT * FROM actions ORDER BY created_at DESC"
         ).fetchall()
 
-    return [format_action(row) for row in rows]
+        status_rows = connection.execute(
+            """
+            SELECT action_id, status, note, changed_at
+            FROM action_status_history
+            ORDER BY changed_at ASC, id ASC
+            """
+        ).fetchall()
+
+        follow_up_rows = connection.execute(
+            """
+            SELECT action_id, note, follow_up_date, citizen_status, created_at
+            FROM action_followup_history
+            ORDER BY created_at ASC, id ASC
+            """
+        ).fetchall()
+
+    status_by_action = {}
+    for item in status_rows:
+        status_by_action.setdefault(item["action_id"], []).append(
+            {
+                "status": item["status"],
+                "note": item["note"],
+                "changed_at": item["changed_at"],
+            }
+        )
+
+    follow_ups_by_action = {}
+    for item in follow_up_rows:
+        follow_ups_by_action.setdefault(item["action_id"], []).append(
+            {
+                "note": item["note"],
+                "follow_up_date": item["follow_up_date"],
+                "citizen_status": item["citizen_status"],
+                "created_at": item["created_at"],
+            }
+        )
+
+    return [
+        format_action(
+            row,
+            status_by_action.get(row["id"], []),
+            follow_ups_by_action.get(row["id"], []),
+        )
+        for row in rows
+    ]
 
 
 # LOCATION INTELLIGENCE: AREA-LEVEL COMPLAINT HOTSPOTS
@@ -1174,7 +1424,7 @@ CATEGORY_KEYWORDS = {
     ],
     "ROAD_DAMAGE": [
         "road", "pothole", "potholes", "crater", "tar", "asphalt", "roadwork",
-        "sadak", "sadak", "gaddha", "gadda", "gadde", "rasta", "raasta",
+        "sadak", "gaddha", "gadda", "gadde", "rasta", "raasta",
         "pallam", "rodu", "street damage",
         "சாலை", "குழி", "பள்ளம்", "रोड", "सड़क", "गड्ढा", "रास्ता",
         "రోడ్డు", "గుంత", "ರಸ್ತೆ", "ಗುಂಡಿ", "റോഡ്", "കുഴി", "রাস্তা",
@@ -1207,6 +1457,21 @@ LOCATION_STOPWORDS = {
     "since", "from", "because", "not", "no", "romba", "bahut", "ye", "yeh",
     "intha", "antha", "inga", "enga", "hamare", "hamara", "mere", "mera",
     "ek", "oru", "one", "two", "three", "damage", "damaged", "broken",
+}
+
+# Generic words that are never a usable place name on their own.
+LOCATION_GENERIC_WORDS = {
+    "area", "areas", "place", "places", "locality", "neighbourhood",
+    "neighborhood", "street", "road", "colony", "layout", "ward", "sector",
+    "zone", "city", "town", "village", "district", "state", "india",
+}
+
+# Verbs/adjectives that commonly get captured in front of a location suffix.
+LOCATION_FILLER_WORDS = {
+    "collected", "collect", "collecting", "working", "works", "broken",
+    "damaged", "dirty", "clean", "full", "overflowing", "smelling", "smell",
+    "coming", "going", "seen", "happening", "facing", "getting", "since",
+    "last", "week", "weeks", "day", "days", "month", "months", "year", "years",
 }
 
 # Romanized markers used to tell Tanglish / Hinglish apart from English.
@@ -1414,23 +1679,39 @@ def _clean_location(value):
         for keyword in keywords if " " not in keyword
     }
     suffix_words = set(LOCATION_SUFFIX_WORDS.split("|"))
-    while words and words[0].lower() in LOCATION_STOPWORDS:
-        words.pop(0)
+
+    def is_trailing_filler(word):
+        word = word.lower().strip(".")
+        return (
+            word in LOCATION_STOPWORDS
+            or word in LOCATION_FILLER_WORDS
+            or word in category_words
+        )
+
     while words and (
-        words[-1].lower() in LOCATION_STOPWORDS
-        or words[-1].lower() in category_words
+        words[0].lower() in LOCATION_STOPWORDS
+        or words[0].lower() in LOCATION_FILLER_WORDS
     ):
+        words.pop(0)
+    while words and is_trailing_filler(words[-1]):
         words.pop()
 
     if not words or len(words) > 6:
         return None
     if all(
-        word.lower() in category_words or word.lower().strip(".") in suffix_words
+        word.lower() in category_words
+        or word.lower().strip(".") in suffix_words
+        or word.lower() in LOCATION_FILLER_WORDS
+        or word.lower() in LOCATION_GENERIC_WORDS
         for word in words
     ):
         return None
+    if len(words) == 1 and words[0].lower() in LOCATION_GENERIC_WORDS:
+        return None
 
     result = " ".join(words)
+    if result.lower() in LOCATION_GENERIC_WORDS:
+        return None
     if result.isascii() and result == result.lower():
         result = result.title()
     return result
@@ -1541,7 +1822,7 @@ def assess_severity(text, category):
     return "NORMAL", "No serious-impact wording detected."
 
 
-def build_summary_description(category, location, duration, original_text):
+def build_summary_description(original_text):
     """Rule-based fallback description: keep the citizen's own words."""
     return (original_text or "").strip()
 
@@ -1590,7 +1871,7 @@ def understand_with_rules(text, expect=None, language_hint=""):
         "severity": severity,
         "severity_reason": severity_reason,
         "language": language,
-        "description": build_summary_description(category, location, duration, text),
+        "description": build_summary_description(text),
         "confidence": confidence,
         "method": "rules",
     }
@@ -1722,7 +2003,9 @@ def understand_complaint(request: UnderstandRequest):
     # Short answers to a specific question are handled by rules only: it is
     # faster, and the citizen's own wording is kept.
     if expect:
+        rules["original_text"] = text
         rules["category_label"] = None
+        rules["missing"] = []
         return rules
 
     llm = understand_with_llm(text, request.language)
@@ -1753,6 +2036,32 @@ def understand_complaint(request: UnderstandRequest):
 
 
 # WHISPER SPEECH TRANSCRIPTION
+
+def _transcribe_blocking(audio_path, selected_language):
+    """Run the non-thread-safe Whisper model off the event loop."""
+    model = get_whisper_model()
+
+    with whisper_transcribe_lock:
+        segments, info = model.transcribe(
+            audio_path,
+            language=selected_language,
+            beam_size=8,
+            patience=1.5,
+            temperature=0,
+            condition_on_previous_text=True,
+            vad_filter=True,
+            vad_parameters={
+                "min_silence_duration_ms": 500
+            }
+        )
+
+        transcript = " ".join(
+            segment.text.strip()
+            for segment in segments
+        ).strip()
+
+    return transcript, info
+
 
 @app.post("/api/transcribe")
 async def transcribe_audio(
@@ -1791,8 +2100,6 @@ async def transcribe_audio(
             temp_file.write(audio_data)
             audio_path = temp_file.name
 
-        model = get_whisper_model()
-
         # Only pass language codes supported by the Whisper tokenizer.
         # For other scheduled Indian languages and code-mixed speech, let
         # Whisper attempt automatic language detection instead.
@@ -1804,24 +2111,11 @@ async def transcribe_audio(
         if selected_language not in whisper_supported_languages:
             selected_language = None
 
-        segments, info = model.transcribe(
+        transcript, info = await run_in_threadpool(
+            _transcribe_blocking,
             audio_path,
-            language=selected_language,
-            beam_size=8,
-            patience=1.5,
-            temperature=0,
-            condition_on_previous_text=True,
-            vad_filter=True,
-            vad_parameters={
-                "min_silence_duration_ms": 500
-            }
+            selected_language,
         )
-
-
-        transcript = " ".join(
-            segment.text.strip()
-            for segment in segments
-        ).strip()
 
         if not transcript:
             raise HTTPException(

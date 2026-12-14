@@ -404,10 +404,3 @@ A more accessible way for citizens to participate in improving their communities
 
 ---
 
-## 13. Repository
-
-GitHub: https://github.com/sekumohamed/CivicVoice
-
-**Project:** CivicVoice
-**Status:** Working prototype
-**Domain:** Civic Technology | Voice AI | Multilingual Accessibility | Smart Governance
